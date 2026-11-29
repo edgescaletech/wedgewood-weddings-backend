@@ -300,6 +300,11 @@ func processCDCMessage(ctx context.Context, conn *sql.Conn, client *sf.Client, k
 	if err != nil {
 		return err
 	}
+	// A broad/custom channel may contain unrelated objects. Acknowledge those
+	// notifications without retaining their payloads or changing wedding records.
+	if entity != "Opportunity" {
+		return saveCDCCheckpoint(ctx, conn, key, replay)
+	}
 	mutations := make(map[string]*models.Event)
 	deletions := make(map[string]time.Time)
 	unconfirmed := make(map[string]bool)

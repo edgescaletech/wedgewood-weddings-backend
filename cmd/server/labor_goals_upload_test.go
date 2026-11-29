@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,9 +33,9 @@ func TestLaborGoalsUploadHandler_EmptyBody(t *testing.T) {
 
 	handler(rec, req)
 
-	// Since DB is nil, it either errors early on empty or 500 on DB connection
-	if rec.Code != http.StatusBadRequest && rec.Code != http.StatusInternalServerError {
-		t.Errorf("expected 400 or 500 for empty csv body, got %d", rec.Code)
+	// An empty CSV fails validation before any database access.
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("expected 422 for empty csv body, got %d", rec.Code)
 	}
 }
 
@@ -49,107 +48,46 @@ Clayton House,2026-01
 	if err == nil {
 		t.Fatalf("expected error for missing FOH/BOH columns, got nil, result=%+v", res)
 	}
-	if !strings.Contains(err.Error(), "CSV must have columns") {
+	if !strings.Contains(strings.Join(err.(*csvValidationError).messages, " "), "CSV must have columns") {
 		t.Errorf("expected 'CSV must have columns' error message, got: %v", err)
 	}
 }
 
-func TestProcessLaborGoalsCSV_TargetParsingAndReupload(t *testing.T) {
+func TestProcessLaborGoalsCSVRejectsInvalidFileWithoutWrites(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
-		t.Fatalf("failed to create sqlmock: %v", err)
+		t.Fatal(err)
 	}
 	defer db.Close()
-
-	// 1. Both present (FOH: 2.23, BOH: 3.51)
-	// 2. FOH blank, BOH present (FOH: NULL, BOH: 3.69)
-	// 3. BOH blank, FOH present (FOH: 2.45, BOH: NULL)
-	// 4. Both blank (FOH: NULL, BOH: NULL)
-	// 5. Invalid text in FOH ("invalid_foh", should skip)
-	// 6. Re-upload clearing: re-uploading a month with blank target replacing prior values
-	csvData := `Venue,Venue #,Month,Region,FOH guests per labor hour,BOH guests per labor hour
-Boulder Ridge,101,2027-01,Bay Area,2.23,3.51
-Boulder Ridge,101,2027-02,Bay Area,,3.69
-Boulder Ridge,101,2027-03,Bay Area,2.45,
-Boulder Ridge,101,2027-04,Bay Area,,
-Boulder Ridge,101,2027-05,Bay Area,invalid_foh,4.00
-Boulder Ridge,101,2027-01,Bay Area,,
-`
-
-	// Row 1: Both present (2.23, 3.51)
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM venues WHERE TRIM(venue_number) = TRIM($1)")).
-		WithArgs("101").
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("venue-1"))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE venues SET venue_number = COALESCE(NULLIF($2, ''), venue_number)")).
-		WithArgs("venue-1", "101", "Bay Area").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO labor_efficiency_targets")).
-		WithArgs("venue-1", "101", 2027, "2027-01", 2.23, 3.51).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	// Row 2: FOH blank, BOH present (nil, 3.69)
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM venues WHERE TRIM(venue_number) = TRIM($1)")).
-		WithArgs("101").
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("venue-1"))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE venues SET venue_number = COALESCE(NULLIF($2, ''), venue_number)")).
-		WithArgs("venue-1", "101", "Bay Area").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO labor_efficiency_targets")).
-		WithArgs("venue-1", "101", 2027, "2027-02", nil, 3.69).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	// Row 3: BOH blank, FOH present (2.45, nil)
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM venues WHERE TRIM(venue_number) = TRIM($1)")).
-		WithArgs("101").
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("venue-1"))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE venues SET venue_number = COALESCE(NULLIF($2, ''), venue_number)")).
-		WithArgs("venue-1", "101", "Bay Area").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO labor_efficiency_targets")).
-		WithArgs("venue-1", "101", 2027, "2027-03", 2.45, nil).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	// Row 4: Both blank (nil, nil)
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM venues WHERE TRIM(venue_number) = TRIM($1)")).
-		WithArgs("101").
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("venue-1"))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE venues SET venue_number = COALESCE(NULLIF($2, ''), venue_number)")).
-		WithArgs("venue-1", "101", "Bay Area").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO labor_efficiency_targets")).
-		WithArgs("venue-1", "101", 2027, "2027-04", nil, nil).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	// Row 5: invalid FOH ("invalid_foh") -> should be skipped, no DB calls
-
-	// Row 6: Re-upload 2027-01 clearing previously set 2.23/3.51 with blank (nil, nil)
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id FROM venues WHERE TRIM(venue_number) = TRIM($1)")).
-		WithArgs("101").
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("venue-1"))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE venues SET venue_number = COALESCE(NULLIF($2, ''), venue_number)")).
-		WithArgs("venue-1", "101", "Bay Area").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO labor_efficiency_targets")).
-		WithArgs("venue-1", "101", 2027, "2027-01", nil, nil).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	res, err := processLaborGoalsCSV(t.Context(), db, strings.NewReader(csvData))
-	if err != nil {
-		t.Fatalf("processLaborGoalsCSV failed: %v", err)
+	mock.ExpectQuery("SELECT id, name").WillReturnRows(sqlmock.NewRows([]string{"id", "name", "venue_number", "region", "timezone"}).AddRow("venue-1", "Boulder Ridge", "101", "West", "America/Denver"))
+	data := "Venue,Month,FOH,BOH\nBoulder Ridge,2027-01,2.5,3.5\nBoulder Ridge,2027-02,NaN,4\n"
+	result, err := processLaborGoalsCSV(t.Context(), db, strings.NewReader(data))
+	if err == nil || result.Imported != 0 || len(result.Errors) == 0 {
+		t.Fatalf("result=%+v err=%v", result, err)
 	}
+	if err = mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
 
-	if res.Imported != 5 {
-		t.Errorf("expected 5 imported rows, got %d", res.Imported)
-	}
-	if res.Skipped != 1 {
-		t.Errorf("expected 1 skipped row (invalid text), got %d", res.Skipped)
-	}
-	if len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "invalid_foh") {
-		t.Errorf("expected error for invalid_foh, got: %v", res.Errors)
-	}
-
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Errorf("unmet mock expectations: %v", err)
+func TestAccountingInvalidRowsRejectWholeFile(t *testing.T) {
+	for _, row := range []string{
+		"2028,1,2028-01,January,2028-02-01,2028-01-01,4,28",
+		"2028,1,2028-01,January,2028-01-01,2028-01-28,abc,28",
+		"2028,1,2028-01,January,2028-01-01,2028-01-28,4,999",
+	} {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := processAccountingPeriodsCSV(t.Context(), db, strings.NewReader("Year,Period Number,Period Key,Month Name,Start Date,End Date,Weeks Count,Days Count\n"+row))
+		if err == nil || result.Imported != 0 {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if err = mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
 	}
 }
 
@@ -162,7 +100,7 @@ func TestProcessLaborGoalsCSVRejectsAbsentTargetCellsWithoutWrites(t *testing.T)
 			}
 			defer db.Close()
 			result, err := processLaborGoalsCSV(t.Context(), db, strings.NewReader("Venue,Month,FOH,BOH\n"+row+"\n"))
-			if err != nil || result.Imported != 0 || result.Skipped != 1 || len(result.Errors) != 1 || !strings.Contains(result.Errors[0], "target cells") {
+			if err == nil || result.Imported != 0 || len(result.Errors) != 1 || !strings.Contains(result.Errors[0], "target cells") {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
 			if err = mock.ExpectationsWereMet(); err != nil {

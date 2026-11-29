@@ -9,10 +9,11 @@ CREATE TABLE IF NOT EXISTS accounting_periods (
     month_name VARCHAR(20) NOT NULL,        -- 'November'
     start_date DATE NOT NULL,
     end_date DATE NOT NULL,
-    weeks_count INTEGER NOT NULL CHECK (weeks_count IN (4, 5)),
+    weeks_count NUMERIC(4,1) NOT NULL, -- inclusive days / 7, rounded to one decimal
     days_count INTEGER NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (end_date > start_date)
+    CHECK (end_date > start_date),
+    CHECK (weeks_count > 0 AND weeks_count = round(days_count::numeric / 7, 1))
 );
 
 CREATE INDEX IF NOT EXISTS ix_accounting_periods_dates ON accounting_periods(start_date, end_date);

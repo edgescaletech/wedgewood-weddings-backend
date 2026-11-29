@@ -31,7 +31,7 @@ func pubsubTopic() string {
 	if v := os.Getenv("SF_PUBSUB_TOPIC"); v != "" {
 		return v
 	}
-	return "/data/ChangeEvents"
+	return "/data/OpportunityChangeEvent"
 }
 
 type sfOAuthResponse struct {

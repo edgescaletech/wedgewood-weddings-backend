@@ -24,12 +24,12 @@ import (
 // =====================================================================
 // Salesforce Pub/Sub API Subscriber - wedding project
 // Connects to Salesforce via gRPC (no ngrok, no public URL needed!)
-// Subscribes to /data/ChangeEvents for real-time Opportunity updates.
+// Subscribes to /data/OpportunityChangeEvent for real-time Opportunity updates.
 // =====================================================================
 
 const (
 	pubsubEndpoint = "api.pubsub.salesforce.com:7443"
-	topicName      = "/data/ChangeEvents" // Listens to ALL enabled objects
+	topicName      = "/data/OpportunityChangeEvent" // Opportunity changes only
 	numRequested   = int32(10)
 )
 

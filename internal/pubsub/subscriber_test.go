@@ -29,8 +29,8 @@ func TestPubsubTopicFallback(t *testing.T) {
 	defer os.Setenv("SF_PUBSUB_TOPIC", orig)
 
 	os.Unsetenv("SF_PUBSUB_TOPIC")
-	if got := pubsubTopic(); got != "/data/ChangeEvents" {
-		t.Errorf("pubsubTopic() default: got %q, want /data/ChangeEvents", got)
+	if got := pubsubTopic(); got != "/data/OpportunityChangeEvent" {
+		t.Errorf("pubsubTopic() default: got %q, want /data/OpportunityChangeEvent", got)
 	}
 
 	// 2. With env var set, should override

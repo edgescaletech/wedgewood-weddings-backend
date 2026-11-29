@@ -24,169 +24,94 @@ func formatDatesRange(start, end time.Time) string {
 	return fmt.Sprintf("%s %d–%s %d", start.Format("Jan"), start.Day(), end.Format("Jan"), end.Day())
 }
 
-// BuildLaborGoalsSummary computes the live weekly and monthly metrics for the Labor Goals Accordion.
+// BuildLaborGoalsSummary uses synced events and imported targets only. Staffing
+// metrics stay nil until a verified schedule source is connected.
 func BuildLaborGoalsSummary(ctx context.Context, db *sql.DB, venueID string, weekStart time.Time) (*models.LaborGoalsSummaryResponse, error) {
-	// 1. Calculate week boundaries (Monday to Sunday)
 	wd := int(weekStart.Weekday())
 	if wd == 0 {
 		wd = 7
 	}
 	monday := weekStart.AddDate(0, 0, -(wd - 1))
-	weekMonday := time.Date(monday.Year(), monday.Month(), monday.Day(), 0, 0, 0, 0, monday.Location())
-	weekSunday := weekMonday.AddDate(0, 0, 6)
-
-	// 2. Lookup 4-4-5 Accounting Period for this week
-	period, err := repositories.GetAccountingPeriodForDate(ctx, db, weekMonday)
+	monday = time.Date(monday.Year(), monday.Month(), monday.Day(), 0, 0, 0, 0, time.UTC)
+	sunday := monday.AddDate(0, 0, 6)
+	period, err := repositories.GetAccountingPeriodForDate(ctx, db, monday)
 	if err != nil {
-		return nil, fmt.Errorf("lookup accounting period: %w", err)
+		return nil, err
 	}
-
-	periodKey := "2026-11"
-	periodMonthName := "November"
-	monthStart := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
-	monthEnd := time.Date(2026, 11, 29, 23, 59, 59, 0, time.UTC)
-
+	resp := &models.LaborGoalsSummaryResponse{VenueID: venueID, IncludedEvents: []models.BudgetEvent{}}
+	resp.WeekPlan.Label = "This week’s plan"
+	resp.WeekPlan.Dates = formatDatesRange(monday, sunday)
+	resp.MonthPlan.Label = "Accounting month unavailable"
+	resp.MonthPlan.Dates = "Upload the accounting calendar for this date."
+	var foh, boh *float64
+	var start, end time.Time
 	if period != nil {
-		periodKey = period.PeriodKey
-		periodMonthName = period.MonthName
-		if t, err := time.Parse("2006-01-02", period.StartDate); err == nil {
-			monthStart = t
+		start, err = time.Parse("2006-01-02", period.StartDate)
+		if err != nil {
+			return nil, err
 		}
-		if t, err := time.Parse("2006-01-02", period.EndDate); err == nil {
-			monthEnd = time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, t.Location())
+		end, err = time.Parse("2006-01-02", period.EndDate)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	// 3. Lookup Venue Targets for this Period
-	target, _ := repositories.GetLaborTarget(ctx, db, venueID, periodKey)
-	fohTarget := 2.10
-	bohTarget := 3.50
-	hasLiveGoal := false
-
-	if target != nil {
-		hasLiveGoal = true
-		if target.FOHTarget != nil && *target.FOHTarget > 0 {
-			fohTarget = *target.FOHTarget
+		resp.PeriodKey = period.PeriodKey
+		resp.MonthPlan.Label = "This month · " + period.MonthName
+		resp.MonthPlan.Dates = formatDatesRange(start, end)
+		target, e := repositories.GetLaborTarget(ctx, db, venueID, period.PeriodKey)
+		if e != nil {
+			return nil, e
 		}
-		if target.BOHTarget != nil && *target.BOHTarget > 0 {
-			bohTarget = *target.BOHTarget
+		if target != nil {
+			foh = validTarget(target.FOHTarget)
+			boh = validTarget(target.BOHTarget)
+			resp.HasLiveGoal = foh != nil || boh != nil
 		}
 	}
-
-	// 4. Query Event Guest Counts for Week and Month
-	weekGuests, weekEvents, err := repositories.GetEventGuestCountAndCount(ctx, db, venueID, weekMonday, weekSunday)
+	guests, events, complete, err := repositories.GetEventBudgetCounts(ctx, db, venueID, monday, sunday)
 	if err != nil {
-		return nil, fmt.Errorf("week guest counts: %w", err)
+		return nil, err
 	}
-
-	monthGuests, monthEvents, err := repositories.GetEventGuestCountAndCount(ctx, db, venueID, monthStart, monthEnd)
-	if err != nil {
-		return nil, fmt.Errorf("month guest counts: %w", err)
+	// At the calendar-year edge a Monday–Sunday week can span two target periods.
+	// Do not apply one month's target to guests outside its accounting dates.
+	weekFoh, weekBoh := foh, boh
+	if period == nil || sunday.After(end) {
+		weekFoh = nil
+		weekBoh = nil
 	}
-
-	// Fallback to Wedgewood baseline demo numbers if no local events are synced yet
-	if weekGuests == 0 && weekEvents == 0 {
-		weekGuests = 540
-		weekEvents = 4
+	resp.WeekPlan.FOH = budgetMetric(guests, events, complete, weekFoh)
+	resp.WeekPlan.BOH = budgetMetric(guests, events, complete, weekBoh)
+	if period != nil {
+		resp.IncludedEvents, err = repositories.GetBudgetEvents(ctx, db, venueID, start, end)
+		if err != nil {
+			return nil, err
+		}
+		guests, events, complete = 0, len(resp.IncludedEvents), true
+		for _, event := range resp.IncludedEvents {
+			if event.GuestCount == nil {
+				complete = false
+			} else {
+				guests += *event.GuestCount
+			}
+		}
+		resp.MonthPlan.FOH = budgetMetric(guests, events, complete, foh)
+		resp.MonthPlan.BOH = budgetMetric(guests, events, complete, boh)
 	}
-	if monthGuests == 0 && monthEvents == 0 {
-		monthGuests = 1350
-		monthEvents = 13
-	}
-
-	// 5. Compute Allowed Budget Hours: Guests / Target LE
-	weekFohBudget := round2(float64(weekGuests) / fohTarget)
-	weekBohBudget := round2(float64(weekGuests) / bohTarget)
-
-	monthFohBudget := round2(float64(monthGuests) / fohTarget)
-	monthBohBudget := round2(float64(monthGuests) / bohTarget)
-
-	// Scheduled hours from current drafts (0 scheduled until shifts are saved)
-	weekFohScheduled := 0.0
-	weekBohScheduled := 0.0
-
-	// Monthly scheduled hours: Wedgewood prototype baseline
-	monthFohScheduled := 315.0
-	monthBohScheduled := 214.5
-	monthStaffedEvents := 9
-
-	// Compute Remaining Hours: Budget - Scheduled
-	weekFohRemaining := round2(weekFohBudget - weekFohScheduled)
-	weekBohRemaining := round2(weekBohBudget - weekBohScheduled)
-
-	monthFohRemaining := round2(monthFohBudget - monthFohScheduled)
-	monthBohRemaining := round2(monthBohBudget - monthBohScheduled)
-
-	// Compute Current LE: Guests / Scheduled
-	var weekFohCurrent, weekBohCurrent float64
-	if weekFohScheduled > 0 {
-		weekFohCurrent = round2(float64(weekGuests) / weekFohScheduled)
-	}
-	if weekBohScheduled > 0 {
-		weekBohCurrent = round2(float64(weekGuests) / weekBohScheduled)
-	}
-
-	var monthFohCurrent, monthBohCurrent float64
-	if monthFohScheduled > 0 {
-		monthFohCurrent = round2(float64(monthGuests) / monthFohScheduled)
-	}
-	if monthBohScheduled > 0 {
-		monthBohCurrent = round2(float64(monthGuests) / monthBohScheduled)
-	}
-
-	resp := &models.LaborGoalsSummaryResponse{
-		VenueID:   venueID,
-		PeriodKey: periodKey,
-		HasLiveGoal: hasLiveGoal,
-		WeekPlan: models.PeriodLaborPlan{
-			Label: "This week’s plan",
-			Dates: formatDatesRange(weekMonday, weekSunday),
-			FOH: models.DepartmentMetric{
-				TargetLE:           fohTarget,
-				CurrentLE:          weekFohCurrent,
-				BudgetHours:        weekFohBudget,
-				ScheduledHours:     weekFohScheduled,
-				RemainingHours:     weekFohRemaining,
-				TotalGuests:        weekGuests,
-				TotalEvents:        weekEvents,
-				EventsWithStaffing: 0,
-			},
-			BOH: models.DepartmentMetric{
-				TargetLE:           bohTarget,
-				CurrentLE:          weekBohCurrent,
-				BudgetHours:        weekBohBudget,
-				ScheduledHours:     weekBohScheduled,
-				RemainingHours:     weekBohRemaining,
-				TotalGuests:        weekGuests,
-				TotalEvents:        weekEvents,
-				EventsWithStaffing: 0,
-			},
-		},
-		MonthPlan: models.PeriodLaborPlan{
-			Label: fmt.Sprintf("This month · %s", periodMonthName),
-			Dates: formatDatesRange(monthStart, monthEnd),
-			FOH: models.DepartmentMetric{
-				TargetLE:           fohTarget,
-				CurrentLE:          monthFohCurrent,
-				BudgetHours:        monthFohBudget,
-				ScheduledHours:     monthFohScheduled,
-				RemainingHours:     monthFohRemaining,
-				TotalGuests:        monthGuests,
-				TotalEvents:        monthEvents,
-				EventsWithStaffing: monthStaffedEvents,
-			},
-			BOH: models.DepartmentMetric{
-				TargetLE:           bohTarget,
-				CurrentLE:          monthBohCurrent,
-				BudgetHours:        monthBohBudget,
-				ScheduledHours:     monthBohScheduled,
-				RemainingHours:     monthBohRemaining,
-				TotalGuests:        monthGuests,
-				TotalEvents:        monthEvents,
-				EventsWithStaffing: monthStaffedEvents,
-			},
-		},
-	}
-
 	return resp, nil
+}
+func validTarget(value *float64) *float64 {
+	if value == nil || *value <= 0 || math.IsNaN(*value) || math.IsInf(*value, 0) {
+		return nil
+	}
+	return value
+}
+func budgetMetric(guests, events int, complete bool, target *float64) models.DepartmentMetric {
+	metric := models.DepartmentMetric{TargetLE: target, TotalEvents: &events}
+	if complete {
+		metric.TotalGuests = &guests
+		if target != nil {
+			budget := round2(float64(guests) / *target)
+			metric.BudgetHours = &budget
+		}
+	}
+	return metric
 }

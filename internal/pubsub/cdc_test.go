@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -135,5 +136,39 @@ func TestCDCMalformedRecordIDsDoNotStartTransaction(t *testing.T) {
 		}
 		conn.Close()
 		db.Close()
+	}
+}
+
+func TestCDCUnrelatedObjectsOnlyAdvanceCheckpoint(t *testing.T) {
+	for _, entity := range []string{"smagicinteract__smsMagic__c", "smagicinteract__Error_Log__c", "Account"} {
+		for _, failed := range []bool{false, true} {
+			t.Run(entity+fmt.Sprint(failed), func(t *testing.T) {
+				db, mock, err := sqlmock.New()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				conn, err := db.Conn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				checkpoint := mock.ExpectExec("INSERT INTO integration_sync_state").WithArgs(cdcSource, "key", []byte{3})
+				if failed {
+					checkpoint.WillReturnError(errors.New("checkpoint unavailable"))
+				} else {
+					checkpoint.WillReturnResult(sqlmock.NewResult(0, 1))
+				}
+				payload := map[string]any{"ChangeEventHeader": map[string]any{"entityName": entity, "changeType": "UPDATE", "recordIds": []any{"a01000000000001"}}}
+				err = processCDCMessage(context.Background(), conn, nil, "key", []byte{3}, payload)
+				if (err != nil) != failed {
+					t.Fatalf("error=%v failed=%v", err, failed)
+				}
+				// No inbox INSERT, event mutation or Salesforce fetch is permitted here.
+				if err = mock.ExpectationsWereMet(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
