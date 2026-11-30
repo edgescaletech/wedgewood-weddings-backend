@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/lib/pq"
 	"strings"
 	"time"
 
@@ -51,20 +52,21 @@ func GetAccountingPeriodForDate(ctx context.Context, db *sql.DB, targetDate time
 	return &p, nil
 }
 
-// GetAccountingPeriodsByYear returns all 12 operational periods for a given year.
+// GetAccountingPeriodsByYear returns uploaded operational periods. Year zero
+// discovers the calendar across years, bounded to 1201 so the handler can report overflow.
 func GetAccountingPeriodsByYear(ctx context.Context, db *sql.DB, year int) ([]models.AccountingPeriod, error) {
 	if db == nil {
 		return nil, fmt.Errorf("database connection is nil")
 	}
 
-	query := `
-		SELECT id, year, period_number, period_key, month_name, start_date, end_date, weeks_count, days_count, created_at
-		FROM accounting_periods
-		WHERE year = $1
-		ORDER BY period_number ASC;
-	`
-
-	rows, err := db.QueryContext(ctx, query, year)
+	query := `SELECT id, year, period_number, period_key, month_name, start_date, end_date, weeks_count, days_count, created_at FROM accounting_periods`
+	var args []any
+	if year != 0 {
+		query += " WHERE year = $1"
+		args = append(args, year)
+	}
+	query += " ORDER BY start_date, period_key LIMIT 1201"
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("get accounting periods by year %d: %w", year, err)
 	}
@@ -103,7 +105,7 @@ func GetLaborTarget(ctx context.Context, db *sql.DB, venueID, periodKey string) 
 	}
 
 	query := `
-		SELECT id, venue_id, COALESCE(venue_number, ''), year, period_key, basis, foh_target, boh_target
+		SELECT id, venue_id, COALESCE(venue_number, ''), year, period_key, foh_target, boh_target
 		FROM labor_efficiency_targets
 		WHERE venue_id = $1 AND period_key = $2
 		LIMIT 1;
@@ -116,7 +118,6 @@ func GetLaborTarget(ctx context.Context, db *sql.DB, venueID, periodKey string) 
 		&t.VenueNumber,
 		&t.Year,
 		&t.PeriodKey,
-		&t.Basis,
 		&t.FOHTarget,
 		&t.BOHTarget,
 	)
@@ -130,22 +131,59 @@ func GetLaborTarget(ctx context.Context, db *sql.DB, venueID, periodKey string) 
 	return &t, nil
 }
 
-// GetLaborTargetsByVenueAndYear returns all targets for a venue in a given year.
-func GetLaborTargetsByVenueAndYear(ctx context.Context, db *sql.DB, venueID string, year int) ([]models.LaborEfficiencyTarget, error) {
+// GetLaborTargets returns targets with venue metadata, optionally filtered by venueID and region.
+func GetLaborTargets(ctx context.Context, db *sql.DB, venueID, region string, year int) ([]models.LaborEfficiencyTarget, error) {
+	return getLaborTargets(ctx, db, venueID, region, "t.year = $1", []any{year})
+}
+
+// GetLaborTargetsRange uses existing period/venue indexes and filters permitted
+// venues in SQL. It performs one read without locks or a write transaction.
+func GetLaborTargetsRange(ctx context.Context, db *sql.DB, venueID, region, from, through string, allowed []string) ([]models.LaborEfficiencyTarget, error) {
+	if len(allowed) == 0 {
+		return []models.LaborEfficiencyTarget{}, nil
+	}
+	return getLaborTargets(ctx, db, venueID, region,
+		"t.period_key >= $1 AND t.period_key <= $2 AND t.period_key ~ '^[0-9]{4}-(0[1-9]|1[0-2])$' AND t.venue_id = ANY($3)",
+		[]any{from, through, pq.Array(allowed)})
+}
+
+func getLaborTargets(ctx context.Context, db *sql.DB, venueID, region, predicate string, args []any) ([]models.LaborEfficiencyTarget, error) {
 	if db == nil {
 		return nil, fmt.Errorf("database connection is nil")
 	}
 
 	query := `
-		SELECT id, venue_id, COALESCE(venue_number, ''), year, period_key, basis, foh_target, boh_target
-		FROM labor_efficiency_targets
-		WHERE venue_id = $1 AND year = $2
-		ORDER BY period_key ASC;
-	`
+		SELECT
+			t.id, t.venue_id, COALESCE(v.name, ''), COALESCE(v.region, ''),
+			COALESCE(t.venue_number, v.venue_number, ''), t.year, t.period_key,
+			t.foh_target, t.boh_target
+		FROM labor_efficiency_targets t
+		LEFT JOIN venues v ON v.id = t.venue_id
+ WHERE ` + predicate
+	argIdx := len(args) + 1
 
-	rows, err := db.QueryContext(ctx, query, venueID, year)
+	if venueID != "" && venueID != "all" {
+		query += fmt.Sprintf(" AND t.venue_id = $%d", argIdx)
+		args = append(args, venueID)
+		argIdx++
+	}
+
+	cleanRegion := strings.TrimSpace(region)
+	if cleanRegion != "" && !strings.EqualFold(cleanRegion, "all") && !strings.EqualFold(cleanRegion, "all regions") {
+		if strings.EqualFold(cleanRegion, "ungrouped") {
+			query += " AND (v.region IS NULL OR TRIM(v.region) = '')"
+		} else {
+			query += fmt.Sprintf(" AND TRIM(v.region) = $%d", argIdx)
+			args = append(args, cleanRegion)
+			argIdx++
+		}
+	}
+
+	query += " ORDER BY v.region ASC, v.name ASC, t.period_key ASC;"
+
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("get labor targets for venue %s year %d: %w", venueID, year, err)
+		return nil, fmt.Errorf("get labor targets: %w", err)
 	}
 	defer rows.Close()
 
@@ -155,10 +193,11 @@ func GetLaborTargetsByVenueAndYear(ctx context.Context, db *sql.DB, venueID stri
 		if err := rows.Scan(
 			&t.ID,
 			&t.VenueID,
+			&t.VenueName,
+			&t.Region,
 			&t.VenueNumber,
 			&t.Year,
 			&t.PeriodKey,
-			&t.Basis,
 			&t.FOHTarget,
 			&t.BOHTarget,
 		); err != nil {
@@ -168,6 +207,35 @@ func GetLaborTargetsByVenueAndYear(ctx context.Context, db *sql.DB, venueID stri
 	}
 
 	return targets, rows.Err()
+}
+
+// GetAllActiveVenues returns a list of all active venues with region and venue number.
+func GetAllActiveVenues(ctx context.Context, db *sql.DB) ([]models.Venue, error) {
+	if db == nil {
+		return nil, fmt.Errorf("database connection is nil")
+	}
+
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, name, COALESCE(venue_number, ''), COALESCE(region, ''), COALESCE(timezone, 'America/Denver')
+		FROM venues
+		WHERE is_active = true
+		ORDER BY region ASC, name ASC;
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("get all active venues: %w", err)
+	}
+	defer rows.Close()
+
+	var venues []models.Venue
+	for rows.Next() {
+		var v models.Venue
+		if err := rows.Scan(&v.ID, &v.Name, &v.VenueNumber, &v.Region, &v.Timezone); err != nil {
+			return nil, err
+		}
+		v.IsActive = true
+		venues = append(venues, v)
+	}
+	return venues, rows.Err()
 }
 
 // GetEventGuestCountAndCount sums guest_count and counts total events in a date range.
@@ -182,7 +250,7 @@ func GetEventGuestCountAndCount(ctx context.Context, db *sql.DB, venueID string,
 	query := `
 		SELECT COALESCE(SUM(guest_count), 0), COUNT(*)
 		FROM events
-		WHERE venue_id = $1
+		WHERE venue_id = $1 AND is_active IS NOT FALSE
 		  AND event_date >= $2::date AND event_date <= $3::date;
 	`
 
@@ -195,105 +263,6 @@ func GetEventGuestCountAndCount(ctx context.Context, db *sql.DB, venueID string,
 	return totalGuests, totalEvents, nil
 }
 
-// UpsertLaborTarget inserts or updates a labor efficiency target row.
-// Conflict key: (venue_id, period_key). On conflict, all mutable fields are overwritten.
-func UpsertLaborTarget(ctx context.Context, db *sql.DB, t *models.LaborEfficiencyTarget) error {
-	if db == nil {
-		return fmt.Errorf("database connection is nil")
-	}
-
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO labor_efficiency_targets
-			(venue_id, venue_number, year, period_key, basis, foh_target, boh_target)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (venue_id, period_key) DO UPDATE SET
-			venue_number = EXCLUDED.venue_number,
-			year         = EXCLUDED.year,
-			basis        = EXCLUDED.basis,
-			foh_target   = EXCLUDED.foh_target,
-			boh_target   = EXCLUDED.boh_target;
-	`,
-		t.VenueID,
-		nilIfEmpty(t.VenueNumber),
-		t.Year,
-		t.PeriodKey,
-		t.Basis,
-		t.FOHTarget,
-		t.BOHTarget,
-	)
-	if err != nil {
-		return fmt.Errorf("upsert labor target (venue=%s period=%s): %w", t.VenueID, t.PeriodKey, err)
-	}
-	return nil
-}
-
-// LookupVenueIDByName returns the venues.id (Salesforce Account ID) matching the given
-// venue name via case-insensitive, trimmed comparison. Returns ("", nil) if not found.
-func LookupVenueIDByName(ctx context.Context, db *sql.DB, name string) (string, error) {
-	if db == nil {
-		return "", fmt.Errorf("database connection is nil")
-	}
-
-	var id string
-	err := db.QueryRowContext(ctx, `
-		SELECT id FROM venues
-		WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))
-		  AND is_active = true
-		ORDER BY id
-		LIMIT 1;
-	`, name).Scan(&id)
-
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("lookup venue by name %q: %w", name, err)
-	}
-	return id, nil
-}
-
-// LookupVenueIDByNumber returns the venues.id (Salesforce Account ID) matching the given
-// venue number (e.g. "328", "214"). Returns ("", nil) if not found.
-func LookupVenueIDByNumber(ctx context.Context, db *sql.DB, venueNum string) (string, error) {
-	if db == nil || strings.TrimSpace(venueNum) == "" {
-		return "", nil
-	}
-
-	var id string
-	err := db.QueryRowContext(ctx, `
-		SELECT id FROM venues
-		WHERE TRIM(venue_number) = TRIM($1)
-		  AND is_active = true
-		ORDER BY id
-		LIMIT 1;
-	`, venueNum).Scan(&id)
-
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("lookup venue by number %q: %w", venueNum, err)
-	}
-	return id, nil
-}
-
-// UpdateVenueMetadata updates the venue_number and/or region on an existing venue record.
-func UpdateVenueMetadata(ctx context.Context, db *sql.DB, venueID, venueNum, region string) error {
-	if db == nil || venueID == "" {
-		return nil
-	}
-
-	_, err := db.ExecContext(ctx, `
-		UPDATE venues
-		SET venue_number = COALESCE(NULLIF($2, ''), venue_number),
-		    region       = COALESCE(NULLIF($3, ''), region),
-		    updated_at   = NOW()
-		WHERE id = $1;
-	`, venueID, venueNum, region)
-	return err
-}
-
-// nilIfEmpty converts an empty string to nil for nullable VARCHAR columns.
 func nilIfEmpty(s string) interface{} {
 	if s == "" {
 		return nil
@@ -301,38 +270,40 @@ func nilIfEmpty(s string) interface{} {
 	return s
 }
 
-// UpsertAccountingPeriod inserts or updates a 4-4-5 operational month row.
-// Conflict key: period_key. On conflict, all calendar dates and metadata are updated.
-func UpsertAccountingPeriod(ctx context.Context, db *sql.DB, p *models.AccountingPeriod) error {
+// GetEventBudgetCounts refuses to treat missing/non-positive event guest values
+// as a complete guest total. A successfully queried empty period is truly zero.
+func GetEventBudgetCounts(ctx context.Context, db *sql.DB, venueID string, start, end time.Time) (guests, events int, complete bool, err error) {
 	if db == nil {
-		return fmt.Errorf("database connection is nil")
+		return 0, 0, false, fmt.Errorf("database unavailable")
 	}
-
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO accounting_periods
-			(year, period_number, period_key, month_name, start_date, end_date, weeks_count, days_count)
-		VALUES ($1, $2, $3, $4, $5::date, $6::date, $7, $8)
-		ON CONFLICT (period_key) DO UPDATE SET
-			year          = EXCLUDED.year,
-			period_number = EXCLUDED.period_number,
-			month_name    = EXCLUDED.month_name,
-			start_date    = EXCLUDED.start_date,
-			end_date      = EXCLUDED.end_date,
-			weeks_count   = EXCLUDED.weeks_count,
-			days_count    = EXCLUDED.days_count;
-	`,
-		p.Year,
-		p.PeriodNumber,
-		p.PeriodKey,
-		p.MonthName,
-		p.StartDate,
-		p.EndDate,
-		p.WeeksCount,
-		p.DaysCount,
-	)
-	if err != nil {
-		return fmt.Errorf("upsert accounting period (%s): %w", p.PeriodKey, err)
-	}
-	return nil
+	var missing int
+	err = db.QueryRowContext(ctx, `SELECT COALESCE(SUM(guest_count),0),COUNT(*),COUNT(*) FILTER (WHERE guest_count IS NULL OR guest_count <= 0) FROM events WHERE venue_id=$1 AND is_active IS NOT FALSE AND event_date >= $2::date AND event_date <= $3::date`, venueID, start.Format("2006-01-02"), end.Format("2006-01-02")).Scan(&guests, &events, &missing)
+	return guests, events, missing == 0, err
 }
 
+// GetBudgetEvents is the single source for the monthly list and its totals.
+// Scope and active-event filtering match the weekly aggregation.
+func GetBudgetEvents(ctx context.Context, db *sql.DB, venueID string, start, end time.Time) ([]models.BudgetEvent, error) {
+	if db == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id,name,event_date,guest_count FROM events WHERE venue_id=$1 AND is_active IS NOT FALSE AND event_date >= $2::date AND event_date <= $3::date ORDER BY event_date,id`, venueID, start.Format("2006-01-02"), end.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []models.BudgetEvent{}
+	for rows.Next() {
+		var event models.BudgetEvent
+		var date time.Time
+		if err = rows.Scan(&event.ID, &event.Name, &date, &event.GuestCount); err != nil {
+			return nil, err
+		}
+		event.EventDate = date.Format("2006-01-02")
+		if event.GuestCount != nil && *event.GuestCount <= 0 {
+			event.GuestCount = nil
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}

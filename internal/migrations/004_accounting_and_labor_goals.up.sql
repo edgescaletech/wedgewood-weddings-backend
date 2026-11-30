@@ -9,10 +9,11 @@ CREATE TABLE IF NOT EXISTS accounting_periods (
     month_name VARCHAR(20) NOT NULL,        -- 'November'
     start_date DATE NOT NULL,
     end_date DATE NOT NULL,
-    weeks_count INTEGER NOT NULL CHECK (weeks_count IN (4, 5)),
+    weeks_count NUMERIC(4,1) NOT NULL, -- inclusive days / 7, rounded to one decimal
     days_count INTEGER NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (end_date > start_date)
+    CHECK (end_date > start_date),
+    CHECK (weeks_count > 0 AND weeks_count = round(days_count::numeric / 7, 1))
 );
 
 CREATE INDEX IF NOT EXISTS ix_accounting_periods_dates ON accounting_periods(start_date, end_date);
@@ -25,7 +26,6 @@ CREATE TABLE IF NOT EXISTS labor_efficiency_targets (
     venue_number VARCHAR(20),                -- Internal Finance property code (e.g. '214', '328')
     year INTEGER NOT NULL,
     period_key VARCHAR(10) NOT NULL,         -- e.g. '2026-11'
-    basis VARCHAR(20) NOT NULL DEFAULT 'Target', -- 'Actual', 'Forecast', 'Target'
     foh_target NUMERIC(6, 2),
     boh_target NUMERIC(6, 2),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),

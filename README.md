@@ -99,7 +99,7 @@ The Users & Access directory requests `GET /api/admin/users?view=directory` with
      -v display_name='First Admin'
    ```
 
-To get the invitation_id : 
+To get the invitation_id :
    ```
    curl -fsSG 'https://api.workos.com/user_management/invitations' \
   -H "Authorization: Bearer $workos_api_key" \
@@ -209,6 +209,26 @@ go run ./cmd/pubsub/
 
 It listens for Salesforce change events and prints them; it does not invalidate the HTTP event cache.
 
+The default channel is `/data/OpportunityChangeEvent`. Enable Opportunity CDC
+and grant the integration user access in Salesforce. Set
+`SF_PUBSUB_TOPIC=/data/OpportunityChangeEvent` explicitly in deployed environments;
+an existing `/data/ChangeEvents` override would still receive unrelated objects.
+Restart the backend after changing it. The database subscriber skips unrelated
+object payloads while advancing replay progress. Existing inbox history is retained.
+Changing the topic creates a separate organization/topic checkpoint and starts
+initial recovery for that subscription; it does not enable CDC in Salesforce.
+
+The HTTP API starts its own database-backed CDC subscriber. Only the instance holding the PostgreSQL leader lock consumes changes. It stores replay checkpoints per Salesforce organization and topic in `integration_sync_state`, using the existing migrations 001 and 003. Event mutations, audit entries, and checkpoints commit together on the leader connection. Failed processing leaves the checkpoint unchanged.
+
+The subscriber resumes from the stored replay ID. On first startup, a rejected replay ID, or a CDC gap event, it establishes a live stream anchor before reconciling all cached active-event weeks and the upcoming scheduling window. The window follows `SF_TO_DB_SYNC_WEEKS_AHEAD` (or `SYNC_WEEKS_AHEAD`), defaulting to four weeks. Recovery takes an exclusive cache coordination lock before scanning; normal scheduled and single-event cache writers hold its shared counterpart across their complete fetch and write. This lets in-flight cache writes finish before the scan. HTTP cache misses use a single lock attempt and fall back to an uncached Salesforce response when recovery is busy; background cache writers can wait. A successful single-event cache fill completes within the request while holding that lock. Recovery applies the buffered response after reconciliation, then resumes normal consumption. Salesforce retains later stream messages while the snapshot runs; no unbounded in-memory buffer is used.
+
+Deletions retain inactive, source-versioned event records rather than physically removing them. Both single and batch cache writes use Salesforce `SystemModstamp` so an older fetch cannot restore a deletion. Only a newer source version can reactivate the record. Event reads and labor guest totals exclude inactive records. All application instances must run this version before relying on this protection; an older binary does not enforce the write guards.
+
+Recovery requires complete Salesforce query results and explicit deletion confirmation through `queryAll`. If a cached record is absent there, recovery durably records an unresolved issue and continues with other records. The hourly scheduled sweep automatically retries unresolved records without guessing that absence means deletion. It does not infer deletion from missing results. Recovery covers the cached scheduling scope, not the organization's entire uncached history. Do not remove checkpoints or deletion markers as routine cleanup.
+
+To run CDC integration tests, set `CDC_TEST_DATABASE_URL` to a disposable PostgreSQL database and run `go test ./internal/pubsub`. Tests create and remove isolated schemas, and one test terminates its own test connection to verify leader failure handling. No Salesforce credentials are used by these tests.
+
+
 ## Development checks
 
 ```sh
@@ -264,3 +284,178 @@ Call `HasGlobalPermission` for global operations and `HasResourcePermission` wit
 The venue-table trigger mirrors inserts and status changes into the registry. Migration 006 sets legacy NULL activity to true and makes the column non-nullable. A suspended venue reopens only when its status is explicitly set to true. A false status suspends access, including global grants when evaluated against that venue, and blocks new assignments. Administrators can inspect and revoke existing assignments while the venue is suspended. Reopening the venue restores access from remaining assignments and keeps the same UUID. The existing Salesforce upserts preserve venue activity on conflict. An external ID reused without a recorded delete still represents the same venue. A hard delete audits direct grants and cascades their removal. Recreating that venue creates a fresh registry UUID.
 
 Apply migrations through 010 before starting the matching release.
+
+### Unresolved Salesforce records and recovery
+
+Apply migration **011** before deploying this code. Recovery records a missing
+`queryAll` result in `unresolved_sync_records`; it does not infer deletion from
+absence. Other records continue syncing after that issue is saved. Transport,
+permission-request, decoding, and database errors still stop the attempt without
+advancing its replay checkpoint. Open issues keep the subscription's status at
+`recovery_incomplete` through subsequent messages and keepalives. An active
+`recovery_required` state is cleared only after full reconciliation completes.
+
+Event list/detail responses include `syncStatus` (`cached`, `unverified`, or
+`live`) and, when reliable, `lastSyncedAt`. Unresolved cached records remain
+visible only under the existing application venue permissions, with an unverified
+warning. Legacy records without a source version have an unknown sync time rather
+than presenting a migration/default timestamp as a successful synchronization.
+The warning is also present in the BEO view/print output.
+
+Event-detail cache misses try the shared recovery lock once. If unavailable, the
+connection is released before fetching from Salesforce, the existing venue check
+still applies, and the response is not cached. Connection checkout and the lock
+query each have a 200ms timeout. When the lock is available, the same protected
+connection covers fetch-and-save. This removes recovery waiting from HTTP requests;
+it does not promise a fixed response time or unlimited database capacity.
+
+#### Automatic verification
+
+The existing scheduled sweep retries up to 20 due unresolved Opportunities after
+its normal weekly sync. There is no additional cron job or manual CLI. Retries
+use the configured Salesforce organization/topic, the existing sweep lock and a
+single non-blocking shared recovery gate. A busy recovery skips this batch. Each
+batch has a two-minute budget and each source check a ten-second timeout.
+
+Current records are refreshed and their warnings cleared automatically. Explicit
+`IsDeleted=true`, or a matching timestamped entry in Salesforce's recent deletion
+history when the record is currently absent, permits a version-guarded soft delete.
+An empty query, 404, expired history or missing history entry never proves deletion.
+Uncertain records retain their warning and are retried on later scheduled runs.
+Retry delays increase from one hour to at most 24 hours; due-time ordering prevents
+one repeatedly failing record from monopolizing the batch. Repeated detections do
+not reset that schedule. All source calls happen outside SQL transactions; data,
+resolution and audit changes commit together on the sweep-lock connection.
+
+The migration's **down** file is destructive to issue tracking. Export the tracking
+table and revert application code before executing down; resolution audit entries
+in `audit_logs` are retained. Application instances must all run the updated writer
+coordination/version guards before relying on these protections.
+
+No outbound Salesforce business-record update path currently exists in this backend
+(the REST adapter's POST is OAuth authentication). This change does not add unused
+mutation-blocking infrastructure or disable unrelated scheduling actions. Any future
+Salesforce record writer must enforce unresolved-record restrictions on the server.
+
+For local verification, point `CDC_TEST_DATABASE_URL` and `RBAC_TEST_DATABASE_URL`
+at a disposable PostgreSQL database and run `go test ./...`. Tests use isolated
+schemas; the pool test holds a real exclusive recovery lock and checks that
+uncached responses leave capacity for an unrelated database read. Live Salesforce
+failover remains a separate deployment validation step.
+
+Labor-goals accounting-period completion uses `ACCOUNTING_PERIOD_REPORTING_TIMEZONE`
+(default `America/Los_Angeles`). This is a shared Finance reporting timezone;
+it does not change venue scheduling timezones or uploaded accounting dates.
+
+### Admin labor-target accounting ranges
+
+The Admin targets page uses the uploaded accounting calendar, not calendar-month
+arithmetic or the latest month containing targets. Last month / 3 months / 12
+months select the latest 1 / 3 / 12 completed accounting periods. A period is
+completed when its inclusive end date is before today in
+`ACCOUNTING_PERIOD_REPORTING_TIMEZONE` (default `America/Los_Angeles`). The backend selects completed periods using that timezone and returns a refresh
+delay until the next reporting midnight. The page refreshes then without minute
+polling. Venue scheduling timezones are unaffected.
+
+Custom From/Through controls select uploaded month/year periods, including future
+periods for target planning, and flag unfinished ranges. Missing, overlapping or
+incomplete calendars produce a visible message rather than guessed boundaries.
+Last month shows Monday–Sunday weekly labels clipped to the period boundaries;
+its monthly target is repeated for context, not presented as a measured weekly
+actual. Actual results remain unavailable until the reporting integration supplies
+them. Longer ranges show monthly points with the year included.
+
+The Admin page loads `GET /api/labor-goals/targets?preset=last12` (also
+`last3` or `last1`). Custom selections use
+`GET /api/labor-goals/targets?fromPeriod=2025-11&throughPeriod=2026-10`, limited to
+120 monthly periods. Both modes return targets, selected periods, available
+calendar months, reporting timezone, reporting date and refresh delay together.
+An incomplete calendar returns a selection message and empty targets while
+preserving calendar options so the user can choose a shorter or custom range.
+The Admin page no longer requests `periods?all=true`; that option is rejected.
+The venue Goals page retains `targets?year=2026` and `periods?year=2026`.
+
+Range requests use one bounded calendar read and one indexed targets query
+filtering authorized venues in SQL; there are no per-period queries, writes or
+locks. No migration is needed for these range reads.
+Upload completion refreshes the current calendar/range, even when the user changed
+selection while the upload was pending. Requests are cancelled and obsolete
+responses ignored. There is no added scheduler, CLI or shared in-memory state.
+
+
+### Immutable annual CSV imports
+
+Apply migration **012** before deploying the annual import handlers. It adds
+`annual_imports`, keyed by `(import_type, year)`, and marks every year already
+containing target/calendar rows as imported. This deliberately protects even
+partial legacy data: review and reconcile such data before rollout rather than
+silently permitting overwrites. The migration does not rewrite imported values.
+
+Target CSVs contain exactly one year. Target files require all 12 monthly rows for
+every included venue; optional annual reference rows are allowed. This validates
+completeness within the file, not whether Finance omitted an entire venue.
+Blank FOH/BOH cells represent unavailable targets; populated cells must be positive
+finite numbers below 10000 with no more than two decimal places. Venue matching
+uses one active-venue snapshot and rejects ambiguous/conflicting identifiers;
+imports no longer edit the venue directory.
+
+Accounting files may contain multiple new years and require all 12 keyed months per year with valid, consecutive dates covering
+January 1 through December 31. Interior periods run Monday–Sunday for 28 or 35
+days; first/last periods may be clipped at the calendar-year boundary (including 27 or 37 days). Migration **004** creates decimal week storage for a fresh accounting schema. Weeks equal days divided by 7, rounded to one decimal. Supplied
+month names, period numbers, weeks and inclusive day counts must agree with dates.
+Previously imported years are immutable, while new years can be appended.
+
+Validation runs before writes. HTTP 422 returns row errors and saves nothing;
+there are no skipped or partially saved rows. Correct the file and retry.
+After validation, one short transaction claims all unique years in ascending order and bulk-copies
+rows in consistent order. A failed transaction rolls back all claims and data; an existing year rejects the entire file, including new years in that file.
+Competing instances claiming the same type/year receive HTTP 409 after the winner
+commits, or a retry message after a three-second lock timeout. Different years
+have independent claims; there is no explicit whole-table lock or process-local
+mutex. Statement timeout is 30 seconds, requests are limited to 8 MiB, and no
+network requests occur inside the transaction. Successful import records retain
+the row count, timestamp and signed-in user ID. No general edit/delete endpoints
+are introduced.
+
+### Staffing labor budgets without ADP
+
+The staffing summary uses uploaded period dates and targets plus synced event
+counts. Budget hours equal guest count divided by the positive department target.
+No demo guest counts, targets, staffing hours or staffed-event totals are substituted.
+Missing/non-positive guest values make the aggregate budget unavailable; an empty
+successfully queried period can have a genuine zero budget. Target/database read
+failures propagate as errors rather than triggering invented defaults. A missing
+calendar leaves the accounting-month section unavailable. A week crossing an
+accounting boundary has unavailable weekly targets/budgets until allocation across
+periods is implemented, rather than applying one target to the wrong dates.
+
+The summary's metric fields are nullable. Scheduled hours, remaining hours, planned
+efficiency and staffed-event counts remain null until a verified staffing source
+is implemented. The UI retains the client layout, labels budget hours explicitly,
+and distinguishes unavailable data from zero. Header/status messages do not claim
+saved drafts or successful ADP publication. The existing interactive demonstration
+roster stays labeled as demonstration data; it is not used in the live summary.
+Existing authentication, authorization and action enablement remain unchanged.
+
+The summary also returns `includedEvents` for the accounting month. The expanded
+list shows synced event names, dates and guest counts, sorted by date and ID.
+Its records are the same records used to compute monthly totals; no separate
+count query or per-event detail requests are made. Missing calendars and empty
+periods display explicit unavailable/empty messages.
+
+
+### Venue Goals & budgets
+
+The venue Goals page retains year selection. It requests
+`/api/labor-goals/targets?year=2026&venueId=...&includePlans=true` using the existing
+`labor_goals.view` venue authorization. Ordinary year callers remain compatible;
+plan metadata is opt-in and requires one explicit venue. The response includes the
+real venue identity/timezone, available uploaded accounting years, imported goals,
+and monthly guest-based budgets. A grouped query reads accounting periods and
+active venue events once for the whole year, with no per-month HTTP/SQL loop.
+Missing guest totals/goals yield unavailable budgets. Scheduled hours, staffing
+coverage and planned/actual efficiency remain unavailable; no prototype actuals,
+forecast labels or fallback calendars are displayed. View weeks links use uploaded
+period boundaries and retain the selected venue. Accounting calendar reveals the
+stored dates and decimal week counts. Failed or obsolete requests never restore
+demo rows or replace the current selection. This view requires no new migration.

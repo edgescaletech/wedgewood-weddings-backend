@@ -5,14 +5,19 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"wedding-project/internal/auth"
 	"wedding-project/internal/models"
 	"wedding-project/internal/repositories"
 	"wedding-project/internal/services"
@@ -46,47 +51,177 @@ func laborGoalsSummaryHandler(db *sql.DB) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// Event names retain the existing schedules.view permission; users
+		// with only labor_goals.view still receive their authorized totals.
+		if user, ok := auth.User(r.Context()); ok {
+			allowed, e := authorizedVenues(r.Context(), db, user.ID, "schedules.view")
+			if e != nil {
+				writeError(w, http.StatusServiceUnavailable, "authorization unavailable")
+				return
+			}
+			if !allowed[venueID] {
+				summary.IncludedEvents = nil
+			}
+		} else {
+			summary.IncludedEvents = nil
+		}
 		writeJSON(w, http.StatusOK, summary)
 	}
 }
 
 func laborGoalsTargetsHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		venueID := r.URL.Query().Get("venueId")
-		yearStr := r.URL.Query().Get("year")
-		year := 2026
-		if yearStr != "" {
-			if parsed, err := strconv.Atoi(yearStr); err == nil && parsed > 0 {
-				year = parsed
+		query := r.URL.Query()
+		venueID, region := query.Get("venueId"), query.Get("region")
+		yearStr := strings.TrimSpace(query.Get("year"))
+		preset, from, through := query.Get("preset"), query.Get("fromPeriod"), query.Get("throughPeriod")
+		rangeView := preset != "" || from != "" || through != ""
+		includePlans := query.Get("includePlans")
+		if query.Has("includePlans") && (includePlans != "true" || rangeView || venueID == "") {
+			writeError(w, 400, "includePlans=true requires venueId and year, without preset or range filters")
+			return
+		}
+		var targets []models.LaborEfficiencyTarget
+		var err error
+		response := map[string]any{"venueId": venueID, "region": region}
+		if rangeView {
+			validPreset := preset == "last1" || preset == "last3" || preset == "last12"
+			if yearStr != "" || (preset != "" && (!validPreset || from != "" || through != "")) || (preset == "" && !validMonthlyRange(from, through)) {
+				writeError(w, http.StatusBadRequest, "provide year, preset (last1/last3/last12), or fromPeriod and throughPeriod as ordered YYYY-MM (at most 120 months); do not combine them")
+				return
+			}
+			timezone := os.Getenv("ACCOUNTING_PERIOD_REPORTING_TIMEZONE")
+			if timezone == "" {
+				timezone = "America/Los_Angeles"
+			}
+			location, zoneErr := time.LoadLocation(timezone)
+			if zoneErr != nil {
+				writeError(w, http.StatusInternalServerError, "invalid reporting timezone configuration")
+				return
+			}
+			now := time.Now().In(location)
+			today := now.Format("2006-01-02")
+			calendar, calendarErr := repositories.GetAccountingPeriodsByYear(r.Context(), db, 0)
+			if calendarErr != nil {
+				writeError(w, http.StatusInternalServerError, "Could not load accounting periods. Please try again.")
+				return
+			}
+			if len(calendar) > 1200 {
+				writeError(w, http.StatusInternalServerError, "accounting calendar exceeds 1200 periods")
+				return
+			}
+			if calendar == nil {
+				calendar = []models.AccountingPeriod{}
+			}
+			selected, selectionErr := services.SelectAccountingRange(calendar, preset, from, through, today)
+			if selected == nil {
+				selected = []models.AccountingPeriod{}
+			}
+			response["availablePeriods"], response["periods"] = calendar, selected
+			response["reportingTimezone"], response["asOfDate"], response["preset"] = timezone, today, preset
+			nextDay := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, location)
+			response["refreshAfterSeconds"] = int(nextDay.Sub(now).Seconds()) + 1
+			response["selectionError"] = ""
+			if selectionErr != nil {
+				response["selectionError"] = selectionErr.Error()
+			} else {
+				from, through = selected[0].PeriodKey, selected[len(selected)-1].PeriodKey
+				allowed := eventVenueAccess(r)
+				ids := make([]string, 0, len(allowed))
+				for id, permitted := range allowed {
+					if permitted {
+						ids = append(ids, id)
+					}
+				}
+				targets, err = repositories.GetLaborTargetsRange(r.Context(), db, venueID, region, from, through, ids)
+			}
+			response["fromPeriod"], response["throughPeriod"] = from, through
+		} else {
+			if yearStr == "" {
+				writeError(w, http.StatusBadRequest, "year is required unless preset or fromPeriod/throughPeriod is supplied")
+				return
+			}
+			year, yearErr := strconv.Atoi(yearStr)
+			if yearErr != nil || year < 1 || year > 9999 {
+				writeError(w, http.StatusBadRequest, "invalid year: must be an integer between 1 and 9999")
+				return
+			}
+			response["year"] = year
+			targets, err = repositories.GetLaborTargets(r.Context(), db, venueID, region, year)
+			if err == nil && includePlans == "true" {
+				plans, e := services.BuildAnnualGoalPlans(r.Context(), db, venueID, year, targets)
+				if e != nil {
+					writeError(w, 500, "Could not load yearly plans. Please try again.")
+					return
+				}
+				venue, e := repositories.GetGoalVenue(r.Context(), db, venueID)
+				if e != nil {
+					log.Printf("[Goals yearly venue] %v", e)
+					writeError(w, 500, "Could not load venue details. Please try again.")
+					return
+				}
+				years, e := repositories.GetAccountingYears(r.Context(), db)
+				if e != nil {
+					writeError(w, 500, "Could not load accounting years. Please try again.")
+					return
+				}
+				response["plans"], response["venue"], response["availableYears"] = plans, venue, years
 			}
 		}
-
-		targets, err := repositories.GetLaborTargetsByVenueAndYear(r.Context(), db, venueID, year)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if targets == nil {
-			targets = []models.LaborEfficiencyTarget{}
+		allowed := eventVenueAccess(r)
+		visible := make([]models.LaborEfficiencyTarget, 0, len(targets))
+		for _, target := range targets {
+			if allowed[target.VenueID] {
+				visible = append(visible, target)
+			}
+		}
+		response["targets"] = visible
+		writeJSON(w, http.StatusOK, response)
+	}
+}
+
+// venuesListHandler returns active venues authorized by the venueAccess middleware.
+func venuesListHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		venues, err := repositories.GetAllActiveVenues(r.Context(), db)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		allowed := eventVenueAccess(r)
+		visible := make([]models.Venue, 0, len(venues))
+		for _, venue := range venues {
+			if allowed[venue.ID] {
+				visible = append(visible, venue)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"venueId": venueID,
-			"year":    year,
-			"targets": targets,
+			"venues": visible,
+			"count":  len(visible),
 		})
 	}
 }
 
 func accountingPeriodsHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		yearStr := r.URL.Query().Get("year")
-		year := 2026
-		if yearStr != "" {
-			if parsed, err := strconv.Atoi(yearStr); err == nil && parsed > 0 {
-				year = parsed
-			}
+		// Calendar discovery now belongs to the combined targets response.
+		if r.URL.Query().Has("all") {
+			writeError(w, http.StatusBadRequest, "all is not supported; use the targets preset/range response")
+			return
 		}
-
+		year := 2026
+		if value := r.URL.Query().Get("year"); value != "" {
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 1 || parsed > 9999 {
+				writeError(w, http.StatusBadRequest, "invalid year")
+				return
+			}
+			year = parsed
+		}
 		periods, err := repositories.GetAccountingPeriodsByYear(r.Context(), db, year)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -95,10 +230,7 @@ func accountingPeriodsHandler(db *sql.DB) http.HandlerFunc {
 		if periods == nil {
 			periods = []models.AccountingPeriod{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"year":    year,
-			"periods": periods,
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"year": year, "periods": periods})
 	}
 }
 
@@ -109,7 +241,8 @@ func accountingPeriodsHandler(db *sql.DB) http.HandlerFunc {
 // laborGoalsUploadHandler handles POST /api/admin/labor-goals/upload.
 //
 // Accepted CSV columns (case-insensitive header matching):
-//	Venue, Month, Basis, FOH guests per labor hour, BOH guests per labor hour
+//
+//	Venue, Month, FOH guests per labor hour, BOH guests per labor hour
 //
 // Optionally a leading "Venue #" / "Venue Number" column is tolerated and
 // stored as venue_number for future reference.
@@ -122,6 +255,7 @@ func laborGoalsUploadHandler(db *sql.DB) http.HandlerFunc {
 
 		log.Printf("[CSV Import: Labor Targets] Received upload request (Content-Type: %s)", r.Header.Get("Content-Type"))
 
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 		var reader io.Reader
 
 		ct := r.Header.Get("Content-Type")
@@ -132,6 +266,7 @@ func laborGoalsUploadHandler(db *sql.DB) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, "multipart parse error: "+err.Error())
 				return
 			}
+			defer r.MultipartForm.RemoveAll()
 			f, header, err := r.FormFile("file")
 			if err != nil {
 				log.Printf("[CSV Import: Labor Targets ERROR] Missing 'file' field: %v", err)
@@ -162,7 +297,7 @@ func laborGoalsUploadHandler(db *sql.DB) http.HandlerFunc {
 		result, err := processLaborGoalsCSV(r.Context(), db, reader)
 		if err != nil {
 			log.Printf("[CSV Import: Labor Targets ERROR] CSV processing failed: %v", err)
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeImportError(w, err)
 			return
 		}
 
@@ -176,7 +311,7 @@ func laborGoalsUploadHandler(db *sql.DB) http.HandlerFunc {
 	}
 }
 
-// processLaborGoalsCSV parses a CSV reader, looks up venues by name/number, and upserts rows.
+// processLaborGoalsCSV validates the whole file before claiming and inserting one annual import.
 func processLaborGoalsCSV(ctx context.Context, db *sql.DB, r io.Reader) (*csvUploadResult, error) {
 	cr := csv.NewReader(r)
 	cr.TrimLeadingSpace = true
@@ -184,7 +319,7 @@ func processLaborGoalsCSV(ctx context.Context, db *sql.DB, r io.Reader) (*csvUpl
 
 	var headers []string
 	colIdx := map[string]int{
-		"venue": -1, "month": -1, "basis": -1,
+		"venue": -1, "month": -1,
 		"foh": -1, "boh": -1, "venuenum": -1, "region": -1,
 	}
 
@@ -202,7 +337,7 @@ func processLaborGoalsCSV(ctx context.Context, db *sql.DB, r io.Reader) (*csvUpl
 
 		cleanRow := make([]string, len(row))
 		curCol := map[string]int{
-			"venue": -1, "month": -1, "basis": -1,
+			"venue": -1, "month": -1,
 			"foh": -1, "boh": -1, "venuenum": -1, "region": -1,
 		}
 		for i, h := range row {
@@ -213,8 +348,6 @@ func processLaborGoalsCSV(ctx context.Context, db *sql.DB, r io.Reader) (*csvUpl
 				curCol["venue"] = i
 			case clean == "month" || clean == "month (yyyy-mm)" || clean == "period" || clean == "period key":
 				curCol["month"] = i
-			case clean == "basis":
-				curCol["basis"] = i
 			case strings.HasPrefix(clean, "foh"):
 				curCol["foh"] = i
 			case strings.HasPrefix(clean, "boh"):
@@ -234,124 +367,157 @@ func processLaborGoalsCSV(ctx context.Context, db *sql.DB, r io.Reader) (*csvUpl
 	}
 
 	if (colIdx["venue"] == -1 && colIdx["venuenum"] == -1) || colIdx["month"] == -1 || colIdx["foh"] == -1 || colIdx["boh"] == -1 {
-		return nil, fmt.Errorf("CSV must have columns: Venue (or Venue #), Month, FOH guests per labor hour, BOH guests per labor hour (got: %v)", strings.Join(headers, ", "))
+		return nil, &csvValidationError{[]string{fmt.Sprintf("CSV must have columns: Venue (or Venue #), Month, FOH guests per labor hour, BOH guests per labor hour (got: %v)", strings.Join(headers, ", "))}}
 	}
 
 	result := &csvUploadResult{Errors: []string{}}
-
+	var targets []models.LaborEfficiencyTarget
+	seen := map[string]bool{}
+	venueMonths := map[string]int{}
+	var venues []models.Venue
+	byName := map[string][]models.Venue{}
+	byNumber := map[string][]models.Venue{}
+	year := 0
 	for {
+		if len(result.Errors) >= 100 {
+			result.Errors = append(result.Errors, "More errors may exist. Correct these errors and retry.")
+			break
+		}
+		if lineNum >= 10020 {
+			result.Errors = append(result.Errors, "CSV exceeds the 10000-row limit")
+			break
+		}
 		lineNum++
 		record, err := cr.Read()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: CSV read error: %v", lineNum, err))
-			result.Skipped++
+			result.Errors = append(result.Errors, fmt.Sprintf("line %d: malformed CSV: %v", lineNum, err))
 			continue
 		}
-
+		if emptyCSVRow(record) {
+			continue
+		}
 		get := func(key string) string {
-			idx := colIdx[key]
-			if idx < 0 || idx >= len(record) {
+			i := colIdx[key]
+			if i < 0 || i >= len(record) {
 				return ""
 			}
-			return strings.TrimSpace(record[idx])
+			return strings.TrimSpace(record[i])
 		}
-
-		venueName := get("venue")
-		periodKey := get("month")
-		basis := get("basis")
-		fohStr := get("foh")
-		bohStr := get("boh")
-		venueNum := get("venuenum")
-		region := get("region")
-
-		if venueName == "" || periodKey == "" {
-			result.Skipped++
+		bad := func(message string) {
+			result.Errors = append(result.Errors, fmt.Sprintf("line %d: %s", lineNum, message))
+		}
+		if colIdx["foh"] >= len(record) || colIdx["boh"] >= len(record) {
+			bad("missing target cells; retain empty CSV cells for unavailable targets")
 			continue
 		}
-
-		// Parse period key to extract year (e.g. "2026-11" → 2026)
-		parts := strings.SplitN(periodKey, "-", 2)
-		if len(parts) != 2 {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: invalid Month format %q (want YYYY-MM)", lineNum, periodKey))
-			result.Skipped++
+		key := get("month")
+		month, e := time.Parse("2006-01", key)
+		annual := strings.HasSuffix(key, "-FY")
+		if annual {
+			month, e = time.Parse("2006", strings.TrimSuffix(key, "-FY"))
+		}
+		if e != nil || month.Year() < 2000 || month.Year() > 2100 {
+			bad("Month must be YYYY-MM (or YYYY-FY for an optional annual reference)")
 			continue
 		}
-		year, err := strconv.Atoi(parts[0])
-		if err != nil || year < 2000 || year > 2100 {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: bad year in period key %q", lineNum, periodKey))
-			result.Skipped++
+		if year == 0 {
+			year = month.Year()
+		}
+		if year != month.Year() {
+			bad("upload exactly one year per file")
 			continue
 		}
-
-		foh, err := strconv.ParseFloat(fohStr, 64)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: FOH %q is not a number", lineNum, fohStr))
-			result.Skipped++
-			continue
-		}
-		boh, err := strconv.ParseFloat(bohStr, 64)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: BOH %q is not a number", lineNum, bohStr))
-			result.Skipped++
-			continue
-		}
-
-		// 1. Try matching by venue_number first (most reliable)
-		var venueID string
-		if venueNum != "" {
-			venueID, err = repositories.LookupVenueIDByNumber(ctx, db, venueNum)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("line %d: error looking up venue #%s: %v", lineNum, venueNum, err))
-			}
-		}
-
-		// 2. Fallback to name lookup if not found by number or number was empty
-		if venueID == "" && venueName != "" {
-			venueID, err = repositories.LookupVenueIDByName(ctx, db, venueName)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("line %d: venue lookup error for %q: %v", lineNum, venueName, err))
-				result.Skipped++
+		values := []*float64{nil, nil}
+		valid := true
+		for i, column := range []string{"foh", "boh"} {
+			text := get(column)
+			if text == "" {
 				continue
 			}
+			value, e := strconv.ParseFloat(text, 64)
+			if e != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 || value >= 10000 || math.Abs(value*100-math.Round(value*100)) > 0.000001 {
+				bad(strings.ToUpper(column) + " must be a positive number below 10000 with at most 2 decimal places")
+				valid = false
+				continue
+			}
+			values[i] = &value
 		}
-
-		if venueID == "" {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: venue %q (#%s) not found in database — skipped", lineNum, venueName, venueNum))
-			result.Skipped++
+		if !valid {
 			continue
 		}
-
-		// 3. Update venues table with venue_number and region if available
-		if venueNum != "" || region != "" {
-			_ = repositories.UpdateVenueMetadata(ctx, db, venueID, venueNum, region)
-		}
-
-		if basis == "" {
-			basis = "Actual"
-		}
-
-		target := &models.LaborEfficiencyTarget{
-			VenueID:     venueID,
-			VenueNumber: venueNum,
-			Year:        year,
-			PeriodKey:   periodKey,
-			Basis:       basis,
-			FOHTarget:   &foh,
-			BOHTarget:   &boh,
-		}
-
-		if err := repositories.UpsertLaborTarget(ctx, db, target); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: DB error: %v", lineNum, err))
-			result.Skipped++
+		if get("venue") == "" && get("venuenum") == "" {
+			bad("venue name or number is required")
 			continue
 		}
+		if venues == nil {
+			venues, e = repositories.GetAllActiveVenues(ctx, db)
+			if e != nil {
+				return nil, e
+			}
+			if venues == nil {
+				venues = []models.Venue{}
+			}
+			for _, v := range venues {
+				name := strings.ToLower(strings.TrimSpace(v.Name))
+				byName[name] = append(byName[name], v)
+				number := strings.TrimSpace(v.VenueNumber)
+				if number != "" {
+					byNumber[number] = append(byNumber[number], v)
+				}
+			}
+		}
+		matches := byNumber[get("venuenum")]
+		if len(matches) == 0 {
+			matches = byName[strings.ToLower(get("venue"))]
+		}
 
-		result.Imported++
+		if len(matches) != 1 {
+			bad("venue was not found uniquely; correct the venue name/number")
+			continue
+		}
+		venue := matches[0]
+		if get("venue") != "" && !strings.EqualFold(strings.TrimSpace(venue.Name), get("venue")) {
+			bad("venue number and name identify different venues")
+			continue
+		}
+		if get("venuenum") != "" && venue.VenueNumber != "" && strings.TrimSpace(venue.VenueNumber) != get("venuenum") {
+			bad("venue number does not match the existing venue")
+			continue
+		}
+		identity := venue.ID + "/" + key
+		if seen[identity] {
+			bad("duplicate venue/month")
+			continue
+		}
+		seen[identity] = true
+		if !annual {
+			venueMonths[venue.ID]++
+		}
+		number := get("venuenum")
+		if number == "" {
+			number = venue.VenueNumber
+		}
+		targets = append(targets, models.LaborEfficiencyTarget{VenueID: venue.ID, VenueNumber: number, Year: year, PeriodKey: key, FOHTarget: values[0], BOHTarget: values[1]})
 	}
-
+	for _, t := range targets {
+		if venueMonths[t.VenueID] != 12 {
+			result.Errors = append(result.Errors, fmt.Sprintf("venue %s must include all 12 months", t.VenueID))
+			venueMonths[t.VenueID] = 12
+		}
+	}
+	if len(targets) == 0 && len(result.Errors) == 0 {
+		result.Errors = append(result.Errors, "CSV contains no target rows")
+	}
+	if len(result.Errors) > 0 {
+		return result, &csvValidationError{result.Errors}
+	}
+	if err := repositories.ImportAnnual(ctx, db, "labor_targets", year, targets, nil); err != nil {
+		return nil, err
+	}
+	result.Imported = len(targets)
 	return result, nil
 }
 
@@ -369,6 +535,7 @@ func accountingPeriodsUploadHandler(db *sql.DB) http.HandlerFunc {
 
 		log.Printf("[CSV Import: Accounting Periods] Received upload request (Content-Type: %s)", r.Header.Get("Content-Type"))
 
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 		var reader io.Reader
 
 		ct := r.Header.Get("Content-Type")
@@ -379,6 +546,7 @@ func accountingPeriodsUploadHandler(db *sql.DB) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, "multipart parse error: "+err.Error())
 				return
 			}
+			defer r.MultipartForm.RemoveAll()
 			f, header, err := r.FormFile("file")
 			if err != nil {
 				log.Printf("[CSV Import: Accounting Periods ERROR] Missing 'file' field: %v", err)
@@ -409,7 +577,7 @@ func accountingPeriodsUploadHandler(db *sql.DB) http.HandlerFunc {
 		result, err := processAccountingPeriodsCSV(r.Context(), db, reader)
 		if err != nil {
 			log.Printf("[CSV Import: Accounting Periods ERROR] CSV processing failed: %v", err)
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeImportError(w, err)
 			return
 		}
 
@@ -524,112 +692,212 @@ func processAccountingPeriodsCSV(ctx context.Context, db *sql.DB, r io.Reader) (
 		}
 	}
 
-	if colIdx["startdate"] == -1 || colIdx["enddate"] == -1 {
-		return nil, fmt.Errorf("CSV must contain at least Start Date and End Date columns (got: %v)", strings.Join(headers, ", "))
+	if colIdx["startdate"] == -1 || colIdx["enddate"] == -1 || colIdx["periodkey"] == -1 {
+		return nil, &csvValidationError{[]string{fmt.Sprintf("CSV must contain Start Date, End Date and Period Key columns (got: %v)", strings.Join(headers, ", "))}}
 	}
 
 	result := &csvUploadResult{Errors: []string{}}
-
+	var periods []models.AccountingPeriod
+	seen := map[string]bool{}
 	for {
+		if len(result.Errors) >= 100 {
+			result.Errors = append(result.Errors, "More errors may exist. Correct these errors and retry.")
+			break
+		}
+		if lineNum >= 10020 {
+			result.Errors = append(result.Errors, "CSV exceeds the 10000-row limit")
+			break
+		}
 		lineNum++
 		record, err := cr.Read()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: CSV read error: %v", lineNum, err))
-			result.Skipped++
+			result.Errors = append(result.Errors, fmt.Sprintf("line %d: malformed CSV: %v", lineNum, err))
 			continue
 		}
-
+		if emptyCSVRow(record) {
+			continue
+		}
 		get := func(key string) string {
-			idx := colIdx[key]
-			if idx < 0 || idx >= len(record) {
+			i := colIdx[key]
+			if i < 0 || i >= len(record) {
 				return ""
 			}
-			return strings.TrimSpace(record[idx])
+			return strings.TrimSpace(record[i])
 		}
-
-		sDateStr := get("startdate")
-		eDateStr := get("enddate")
-		if sDateStr == "" || eDateStr == "" {
-			result.Skipped++
+		bad := func(message string) {
+			result.Errors = append(result.Errors, fmt.Sprintf("line %d: %s", lineNum, message))
+		}
+		start, e1 := parseFlexibleDate(get("startdate"))
+		end, e2 := parseFlexibleDate(get("enddate"))
+		if e1 != nil || e2 != nil || !end.After(start) {
+			bad("valid Start Date and End Date are required, with end after start")
+			continue
+		}
+		y := start.Year()
+		if get("year") != "" {
+			var e error
+			y, e = strconv.Atoi(get("year"))
+			if e != nil {
+				bad("invalid year")
+				continue
+			}
+		}
+		if y < 2000 || y > 2100 || start.Year() != y || end.Year() != y {
+			bad("dates must belong to the specified year (2000–2100)")
 			continue
 		}
 
-		sDate, err := parseFlexibleDate(sDateStr)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: invalid start date %q: %v", lineNum, sDateStr, err))
-			result.Skipped++
+		key := get("periodkey")
+		if key == "" {
+			bad("Period Key (YYYY-MM) is required")
 			continue
 		}
-		eDate, err := parseFlexibleDate(eDateStr)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: invalid end date %q: %v", lineNum, eDateStr, err))
-			result.Skipped++
+		month, e := time.Parse("2006-01", key)
+		if e != nil || month.Year() != y {
+			bad("Period Key must be YYYY-MM and match Year")
 			continue
 		}
-
-		year := sDate.Year()
-		if yStr := get("year"); yStr != "" {
-			if y, err := strconv.Atoi(yStr); err == nil && y > 2000 {
-				year = y
+		num := int(month.Month())
+		if text := get("periodnum"); text != "" {
+			value, e := strconv.Atoi(text)
+			if e != nil || value != num {
+				bad("Period Number must match Period Key month (1–12)")
+				continue
 			}
 		}
-
-		periodKey := get("periodkey")
-		if periodKey == "" {
-			periodKey = fmt.Sprintf("%04d-%02d", year, int(sDate.Month()))
+		name := month.Month().String()
+		if text := get("monthname"); text != "" && !strings.EqualFold(text, name) && !strings.EqualFold(text, name[:3]) {
+			bad("Month Name must match Period Key")
+			continue
 		}
-
-		periodNum := int(sDate.Month())
-		if pStr := get("periodnum"); pStr != "" {
-			if pn, err := strconv.Atoi(pStr); err == nil && pn >= 1 && pn <= 13 {
-				periodNum = pn
+		days := int(end.Sub(start).Hours()/24) + 1
+		if text := get("days"); text != "" {
+			value, e := strconv.Atoi(text)
+			if e != nil || value != days {
+				bad("Days Count does not match inclusive dates")
+				continue
 			}
 		}
-
-		monthName := get("monthname")
-		if monthName == "" {
-			monthName = sDate.Month().String()
-		}
-
-		days := int(eDate.Sub(sDate).Hours()/24) + 1
-		if dStr := get("days"); dStr != "" {
-			if d, err := strconv.Atoi(dStr); err == nil && d > 0 {
-				days = d
+		weeks := math.Round(float64(days)/7*10) / 10
+		if text := get("weeks"); text != "" {
+			value, e := strconv.ParseFloat(text, 64)
+			if e != nil || math.IsNaN(value) || math.IsInf(value, 0) || math.Abs(value-weeks) > 0.000001 {
+				bad(fmt.Sprintf("Weeks must equal inclusive days / 7 rounded to one decimal (want %.1f)", weeks))
+				continue
 			}
 		}
-
-		weeks := 4
-		if days >= 32 {
-			weeks = 5
+		if num != 1 && num != 12 && days != 28 && days != 35 {
+			bad("interior accounting periods must have 28 or 35 days")
+			continue
 		}
-		if wStr := get("weeks"); wStr != "" {
-			if w, err := strconv.Atoi(wStr); err == nil && (w == 4 || w == 5) {
-				weeks = w
-			}
-		}
-
-		period := &models.AccountingPeriod{
-			Year:         year,
-			PeriodNumber: periodNum,
-			PeriodKey:    periodKey,
-			MonthName:    monthName,
-			StartDate:    sDate.Format("2006-01-02"),
-			EndDate:      eDate.Format("2006-01-02"),
-			WeeksCount:   weeks,
-			DaysCount:    days,
-		}
-
-		if err := repositories.UpsertAccountingPeriod(ctx, db, period); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("line %d: DB error: %v", lineNum, err))
-			result.Skipped++
+		// Jan/Dec are clipped to year boundaries: at most six days shorter/longer.
+		if days < 22 || days > 41 {
+			bad("accounting period must contain 22–41 days at year boundaries")
 			continue
 		}
 
-		result.Imported++
+		if seen[key] {
+			bad("duplicate Period Key")
+			continue
+		}
+		seen[key] = true
+		periods = append(periods, models.AccountingPeriod{Year: y, PeriodNumber: num, PeriodKey: key, MonthName: name, StartDate: start.Format("2006-01-02"), EndDate: end.Format("2006-01-02"), WeeksCount: weeks, DaysCount: days})
+	}
+	sort.Slice(periods, func(i, j int) bool { return periods[i].PeriodKey < periods[j].PeriodKey })
+	byYear := map[int][]models.AccountingPeriod{}
+	for _, p := range periods {
+		byYear[p.Year] = append(byYear[p.Year], p)
+	}
+	if len(periods) == 0 {
+		result.Errors = append(result.Errors, "CSV contains no valid accounting periods")
+	}
+	years := make([]int, 0, len(byYear))
+	for year := range byYear {
+		years = append(years, year)
+	}
+	sort.Ints(years)
+	for _, year := range years {
+		group := byYear[year]
+		if len(group) != 12 {
+			result.Errors = append(result.Errors, fmt.Sprintf("%d: accounting calendar must contain all 12 months", year))
+			continue
+		}
+		if group[0].StartDate != fmt.Sprintf("%04d-01-01", year) || group[11].EndDate != fmt.Sprintf("%04d-12-31", year) {
+			result.Errors = append(result.Errors, fmt.Sprintf("%d: accounting year must cover January 1 through December 31", year))
+		}
+		for i, p := range group {
+			if p.PeriodNumber != i+1 {
+				result.Errors = append(result.Errors, fmt.Sprintf("%d: include January through December exactly once", year))
+			}
+			if i > 0 {
+				prev, _ := time.Parse("2006-01-02", group[i-1].EndDate)
+				if prev.AddDate(0, 0, 1).Format("2006-01-02") != p.StartDate {
+					result.Errors = append(result.Errors, fmt.Sprintf("%d: accounting dates must be consecutive without gaps or overlaps", year))
+				}
+			}
+			start, _ := time.Parse("2006-01-02", p.StartDate)
+			end, _ := time.Parse("2006-01-02", p.EndDate)
+			if (i > 0 && start.Weekday() != time.Monday) || (i < 11 && end.Weekday() != time.Sunday) {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: periods must start Monday and end Sunday except at year boundaries", p.PeriodKey))
+			}
+		}
 	}
 
+	if len(result.Errors) > 0 {
+		return result, &csvValidationError{result.Errors}
+	}
+	if err := repositories.ImportAnnual(ctx, db, "accounting_periods", 0, nil, periods); err != nil {
+		return nil, err
+	}
+	result.Imported = len(periods)
 	return result, nil
+}
+
+type csvValidationError struct{ messages []string }
+
+func (e *csvValidationError) Error() string {
+	return "Upload rejected. No data was saved. Correct the CSV and retry."
+}
+func emptyCSVRow(record []string) bool {
+	for _, v := range record {
+		if strings.TrimSpace(v) != "" {
+			return false
+		}
+	}
+	return true
+}
+func writeImportError(w http.ResponseWriter, err error) {
+	var validation *csvValidationError
+	if errors.As(err, &validation) {
+		writeJSON(w, 422, map[string]any{"error": err.Error(), "errors": validation.messages, "imported": 0})
+		return
+	}
+	if errors.Is(err, repositories.ErrYearImported) {
+		writeError(w, 409, err.Error())
+		return
+	}
+	if errors.Is(err, repositories.ErrImportBusy) {
+		writeError(w, 409, err.Error())
+		return
+	}
+	log.Printf("[CSV Import] failed: %v", err)
+	writeError(w, 500, "Import could not be completed. No data was saved. Please try again.")
+}
+
+// Monthly keys are compared only after strict parsing; requests are bounded to
+// ten years so a custom view cannot request an unbounded target history.
+func validMonthlyRange(from, through string) bool {
+	start, err := time.Parse("2006-01", from)
+	if err != nil || start.Year() < 1 || start.Format("2006-01") != from {
+		return false
+	}
+	end, err := time.Parse("2006-01", through)
+	if err != nil || end.Year() < 1 || end.Format("2006-01") != through {
+		return false
+	}
+	months := (end.Year()-start.Year())*12 + int(end.Month()) - int(start.Month())
+	return months >= 0 && months < 120
 }

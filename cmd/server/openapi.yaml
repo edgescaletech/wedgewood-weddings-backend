@@ -39,12 +39,17 @@ paths:
         '500': {description: Could not build the summary}
   /api/labor-goals/targets:
     get:
-      summary: List Labor targets for a venue and year
-      description: Requires labor_goals.view for the requested active venue.
+      summary: List authorized labor targets for a year or accounting-month range
+      description: Returns only active venues where the caller has labor_goals.view. Supply exactly one of year, preset, or both fromPeriod and throughPeriod. Presets select completed uploaded accounting periods in the configured reporting timezone. Preset and range responses include calendar metadata; unavailable selections return selectionError and empty targets so calendar controls remain usable. Ranges are inclusive, contain monthly targets only, and are limited to 120 months. An explicitly requested unauthorized venue is rejected.
       security: [{SessionCookie: []}]
       parameters:
-        - {name: venueId, in: query, required: true, schema: {type: string}, description: Salesforce venue ID}
-        - {name: year, in: query, schema: {type: integer, default: 2026}}
+        - {name: venueId, in: query, schema: {type: string}, description: Optional Salesforce venue ID}
+        - {name: region, in: query, schema: {type: string}, description: Optional region filter; Ungrouped selects unassigned venues}
+        - {name: year, in: query, schema: {type: integer, minimum: 1, maximum: 9999}, description: Planning year; cannot be combined with preset or a range}
+        - {name: includePlans, in: query, schema: {type: boolean}, description: Set true with venueId and year to include uploaded accounting periods and guest-based budgets for the venue Goals page. Staffing fields remain null.}
+        - {name: preset, in: query, schema: {type: string, enum: [last1, last3, last12]}, description: Latest 1 or 3 or 12 completed accounting periods}
+        - {name: fromPeriod, in: query, schema: {type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$'}, description: First accounting month inclusive; requires throughPeriod}
+        - {name: throughPeriod, in: query, schema: {type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$'}, description: Last accounting month inclusive; requires fromPeriod}
       responses:
         '200':
           description: Labor targets
@@ -54,11 +59,40 @@ paths:
                 type: object
                 properties:
                   venueId: {type: string}
+                  region: {type: string}
                   year: {type: integer}
+                  venue:
+                    type: object
+                    properties:
+                      id: {type: string}
+                      name: {type: string}
+                      timezone: {type: string}
+                  availableYears: {type: array, items: {type: integer}}
+                  plans:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        period: {$ref: '#/components/schemas/AccountingPeriod'}
+                        foh: {$ref: '#/components/schemas/DepartmentMetric'}
+                        boh: {$ref: '#/components/schemas/DepartmentMetric'}
+                  fromPeriod: {type: string}
+                  throughPeriod: {type: string}
+                  preset: {type: string}
+                  reportingTimezone: {type: string}
+                  asOfDate: {type: string, format: date}
+                  refreshAfterSeconds: {type: integer, minimum: 1}
+                  selectionError: {type: string}
+                  periods:
+                    type: array
+                    items: {$ref: '#/components/schemas/AccountingPeriod'}
+                  availablePeriods:
+                    type: array
+                    items: {$ref: '#/components/schemas/AccountingPeriod'}
                   targets:
                     type: array
                     items: {$ref: '#/components/schemas/LaborEfficiencyTarget'}
-        '400': {description: venueId is required}
+        '400': {description: Missing, invalid, inverted, oversized or conflicting year/range filters}
         '401': {description: Authentication required}
         '403': {description: Account inactive or venue access denied}
         '500': {description: Could not load targets}
@@ -81,13 +115,14 @@ paths:
                   periods:
                     type: array
                     items: {$ref: '#/components/schemas/AccountingPeriod'}
+        '400': {description: Invalid calendar filters or uploaded calendar exceeds the limit}
         '401': {description: Authentication required}
         '403': {description: Account inactive}
         '500': {description: Could not load periods}
   /api/admin/labor-goals/upload:
     post:
       summary: Import Labor targets (labor_goals.manage)
-      description: Upserts targets from CSV. Rows identify a venue by name or number and include month, FOH, and BOH columns.
+      description: Atomically imports one previously unimported year. Include all 12 months per included active venue; optional YYYY-FY reference rows are supported. Blank targets mean unavailable. Duplicate or invalid rows reject the entire file. Existing target years are immutable. Venue metadata is not changed. Maximum request size is 8 MiB.
       security: [{SessionCookie: []}]
       requestBody:
         required: true
@@ -107,17 +142,29 @@ paths:
             schema: {type: string}
       responses:
         '200':
-          description: Import results and row warnings
+          description: Entire year imported and locked; no rows skipped
           content:
             application/json:
               schema: {$ref: '#/components/schemas/CsvUploadResult'}
-        '400': {description: Invalid upload or CSV}
+        '400': {description: Invalid request body}
+        '409': {description: Year already imported or competing import timed out; no data saved}
+        '422':
+          description: CSV validation failed; no data saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: {type: string}
+                  errors: {type: array, items: {type: string}}
+                  imported: {type: integer, enum: [0]}
+        '500': {description: Import failed; no data saved}
         '401': {description: Authentication required}
         '403': {description: Account inactive or permission denied}
   /api/admin/accounting-periods/upload:
     post:
       summary: Import accounting periods (labor_goals.manage)
-      description: Upserts accounting periods from CSV.
+      description: Atomically imports one or more complete new accounting years, 12 periods per year. Dates must cover January 1 through December 31 without gaps or overlaps per year. Weeks equal inclusive days divided by 7 rounded to one decimal; January and December can be clipped at year boundaries. If any year already exists, the entire file is rejected. Invalid rows reject the entire file. Existing years cannot be overwritten; new years remain importable. Maximum request size is 8 MiB.
       security: [{SessionCookie: []}]
       requestBody:
         required: true
@@ -137,11 +184,23 @@ paths:
             schema: {type: string}
       responses:
         '200':
-          description: Import results and row warnings
+          description: Entire year imported and locked; no rows skipped
           content:
             application/json:
               schema: {$ref: '#/components/schemas/CsvUploadResult'}
-        '400': {description: Invalid upload or CSV}
+        '400': {description: Invalid request body}
+        '409': {description: Year already imported or competing import timed out; no data saved}
+        '422':
+          description: CSV validation failed; no data saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: {type: string}
+                  errors: {type: array, items: {type: string}}
+                  imported: {type: integer, enum: [0]}
+        '500': {description: Import failed; no data saved}
         '401': {description: Authentication required}
         '403': {description: Account inactive or permission denied}
   /api/admin/users:
@@ -806,7 +865,7 @@ components:
         monthName: {type: string}
         startDate: {type: string, format: date}
         endDate: {type: string, format: date}
-        weeksCount: {type: integer}
+        weeksCount: {type: number, multipleOf: 0.1}
         daysCount: {type: integer}
         createdAt: {type: string, format: date-time}
     LaborEfficiencyTarget:
@@ -823,14 +882,14 @@ components:
     DepartmentMetric:
       type: object
       properties:
-        targetLe: {type: number}
-        currentLe: {type: number}
-        budgetHours: {type: number}
-        scheduledHours: {type: number}
-        remainingHours: {type: number}
-        totalGuests: {type: integer}
-        totalEvents: {type: integer}
-        eventsWithStaffing: {type: integer}
+        targetLe: {type: number, nullable: true}
+        currentLe: {type: number, nullable: true}
+        budgetHours: {type: number, nullable: true}
+        scheduledHours: {type: number, nullable: true}
+        remainingHours: {type: number, nullable: true}
+        totalGuests: {type: integer, nullable: true}
+        totalEvents: {type: integer, nullable: true}
+        eventsWithStaffing: {type: integer, nullable: true}
     PeriodLaborPlan:
       type: object
       properties:
@@ -847,6 +906,17 @@ components:
         monthPlan: {$ref: '#/components/schemas/PeriodLaborPlan'}
         periodKey: {type: string}
         hasLiveGoal: {type: boolean}
+        includedEvents:
+          type: array
+          nullable: true
+          description: Active events at the requested venue in the selected accounting month; also used to calculate monthly totals. Event details require the existing schedules.view permission; otherwise null.
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              name: {type: string}
+              eventDate: {type: string, format: date}
+              guestCount: {type: integer, nullable: true}
     AccessGrants:
       type: object
       required: [roles, permissions]
